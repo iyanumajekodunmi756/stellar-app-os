@@ -14,9 +14,20 @@ export const WEBHOOK_EVENT_TYPES = [
   'milestone.payout.approved',
   'planter.tree.registered',
   'planter.tree.verified',
+  'tree.planted',
+  'tree.verified',
+  'tree.grown',
+  'tree.died',
   'tree.status.changed',
   'planter.tree.health.updated',
   'planter.milestone.claimed',
+  // Offset-verification lifecycle events (issue #1378). These are the
+  // buyer/registry-facing events described in `./offset-verification.ts`.
+  'credit.verified',
+  'project.approved',
+  'credit.retired',
+  'price.changed',
+  'project.status.changed',
 ] as const;
 
 export type DispatchEventType = (typeof WEBHOOK_EVENT_TYPES)[number];
@@ -28,15 +39,35 @@ export type DeliveryStatus = 'pending' | 'retrying' | 'success' | 'failed';
 
 export interface WebhookSubscriptionRow {
   id: number;
-  planter_id: number;
+  public_id?: string;
+  planter_id: number | null;
+  client_id?: string | null;
+  api_key_id?: number | null;
+  owner_wallet?: string | null;
   url: string;
-  secret: string;
+  description?: string | null;
+  secret: string | null;
+  secret_encrypted?: string | null;
+  secret_last_four?: string | null;
+  secret_rotated_at?: Date | string | null;
+  previous_secret_encrypted?: string | null;
+  previous_secret_expires_at?: Date | string | null;
   event_types: string[];
   is_active: boolean;
+  consecutive_failures?: number;
+  last_delivery_at?: Date | string | null;
+  last_delivery_status?: DeliveryStatus | null;
+  disabled_at?: Date | string | null;
+  disabled_reason?: string | null;
   created_at: Date;
   updated_at: Date;
   deleted_at: Date | null;
 }
+
+export type SafeWebhookSubscriptionRow = Omit<
+  WebhookSubscriptionRow,
+  'secret' | 'secret_encrypted' | 'previous_secret_encrypted'
+>;
 
 export interface WebhookDeliveryRow {
   id: number;
@@ -50,6 +81,8 @@ export interface WebhookDeliveryRow {
   error_message: string | null;
   attempt_count: number;
   max_attempts: number;
+  duration_ms?: number | null;
+  failed_at?: Date | null;
   next_attempt_at: Date | null;
   delivered_at: Date | null;
   created_at: Date;
@@ -66,6 +99,9 @@ export interface MilestonePayoutApprovedPayload {
   loanId: string;
   farmerWalletAddress: string;
   releasedAmountUsdc: number;
+  farmerPayoutUsdc?: number;
+  verifierWalletAddress?: string;
+  verifierRewardUsdc?: number;
   network: 'testnet' | 'mainnet';
   transactionHash: string;
   explorerUrl: string;
@@ -151,6 +187,90 @@ export interface PlanterMilestoneClaimedPayload {
   transactionHash: string;
   explorerUrl: string;
   claimedAt: string; // ISO 8601
+}
+
+// ── Offset-verification payloads (issue #1378) ────────────────────────────────
+//
+// Built and validated by `./offset-verification.ts`; the dispatcher only ever
+// sees payloads that passed those builders.
+
+/** Payload for `credit.verified` — a verifier/registry confirmed issued credits. */
+export interface CreditVerifiedPayload {
+  creditId: string;
+  assetCode: string;
+  projectId: string;
+  projectName: string;
+  /** Tonnes of CO2e verified in this event (may be a partial issuance). */
+  quantityTonnes: number;
+  vintage: number;
+  standard: string;
+  verifier: string;
+  registry: string;
+  /** Link to the registry report backing this verification, when public. */
+  verificationReportUrl: string | null;
+  transactionHash: string;
+  explorerUrl: string;
+  verifiedAt: string; // ISO 8601
+}
+
+/** Payload for `project.approved` — a carbon project passed review. */
+export interface ProjectApprovedPayload {
+  projectId: string;
+  projectName: string;
+  projectType: string;
+  region: string;
+  standard: string;
+  /** Tonnes of CO2e the project is expected to deliver per year. */
+  expectedAnnualTonnes: number;
+  approvedBy: string;
+  approvalReference: string;
+  transactionHash: string | null;
+  explorerUrl: string | null;
+  approvedAt: string; // ISO 8601
+}
+
+/** Payload for `credit.retired` — a buyer retired credits against an emission. */
+export interface CreditRetiredPayload {
+  creditId: string;
+  assetCode: string;
+  projectId: string;
+  buyerWallet: string;
+  /** Tonnes retired in this event. */
+  quantityTonnes: number;
+  /** Human-readable reason, e.g. "FY2026 Scope 3 offset". */
+  retirementPurpose: string | null;
+  beneficiary: string | null;
+  retirementCertificateUrl: string | null;
+  transactionHash: string;
+  explorerUrl: string;
+  retiredAt: string; // ISO 8601
+}
+
+/** Payload for `price.changed` — a listed series was repriced. */
+export interface PriceChangedPayload {
+  assetCode: string;
+  projectId: string;
+  currency: string;
+  previousPricePerTon: number;
+  pricePerTon: number;
+  /** Derived by the platform as `(pricePerTon - previousPricePerTon) / previousPricePerTon`. */
+  changePercent: number;
+  reason: string | null;
+  transactionHash: string | null;
+  explorerUrl: string | null;
+  changedAt: string; // ISO 8601
+}
+
+/** Payload for `project.status.changed` — a project moved lifecycle status. */
+export interface ProjectStatusChangedPayload {
+  projectId: string;
+  projectName: string;
+  previousStatus: string;
+  newStatus: string;
+  note: string | null;
+  transactionHash: string | null;
+  explorerUrl: string | null;
+  changedAt: string; // ISO 8601
 }
 
 /** Discriminated envelope POSTed to planter backends. */

@@ -1,7 +1,9 @@
 import { notFound } from 'next/navigation';
 import type { ReactNode } from 'react';
 import { AdminProjectDetailView } from '@/components/organisms/AdminProjectDetail/AdminProjectDetailView';
-import { getMockAdminProjectDetailById } from '@/lib/api/mock/adminProjectDetails';
+import { getAdminProjectById } from '@/lib/admin/projects';
+
+export const dynamic = 'force-dynamic';
 
 interface AdminProjectDetailPageProps {
   params: Promise<{
@@ -13,7 +15,7 @@ export default async function AdminProjectDetailPage({
   params,
 }: AdminProjectDetailPageProps): Promise<ReactNode> {
   const { projectId } = await params;
-  const project = getMockAdminProjectDetailById(projectId);
+  const project = await getAdminProjectById(projectId);
 
   if (!project) {
     notFound();

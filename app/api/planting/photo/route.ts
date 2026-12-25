@@ -9,6 +9,10 @@ import { sendPhotoUploadedEmail } from '@/lib/email/sendgrid';
 import { getPool } from '@/lib/db/client';
 import { encodeGeohash } from '@/lib/geo/geohash';
 import { buildRegionHash } from '@/lib/geo/regionHash';
+import {
+  guardUploadAgainstDuplicates,
+  safelyRecordUploadedPhotoHash,
+} from '@/lib/image/upload-dedup';
 
 const MAX_DISTANCE_METERS = 500;
 
@@ -36,6 +40,30 @@ export async function POST(request: Request) {
 
     const buffer = Buffer.from(await photo.arrayBuffer());
 
+    const dedupVerdict = await guardUploadAgainstDuplicates(buffer, {
+      entityType: 'tree',
+      entityId: treeId || farmerId,
+      routeLabel: 'planting/photo',
+    });
+
+    if (dedupVerdict.isDuplicate) {
+      return NextResponse.json(
+        {
+          error: 'Duplicate photo detected.',
+          code: 'DUPLICATE_PHOTO',
+          distance: dedupVerdict.distance,
+          similarity: dedupVerdict.similarityScore,
+          threshold: dedupVerdict.threshold,
+          duplicateOf: dedupVerdict.duplicateOf,
+          hash: dedupVerdict.phash.hex,
+        },
+        { status: 422 }
+      );
+    }
+
+    let exifLat: number | undefined;
+    let exifLon: number | undefined;
+
     // Extract EXIF GPS data for validation
     const exifData = await exifr.gps(buffer).catch((err) => {
       console.warn('Exifr extraction warning:', err);
@@ -43,7 +71,8 @@ export async function POST(request: Request) {
     });
 
     if (exifData && exifData.latitude !== undefined && exifData.longitude !== undefined) {
-      const { latitude: exifLat, longitude: exifLon } = exifData;
+      exifLat = exifData.latitude;
+      exifLon = exifData.longitude;
       const distance = getDistance(lat, lon, exifLat, exifLon);
       if (distance > MAX_DISTANCE_METERS) {
         return NextResponse.json(
@@ -68,31 +97,28 @@ export async function POST(request: Request) {
     // Upload to IPFS
     const ipfsResult = await uploadToIpfs(buffer, `${farmerId}-${Date.now()}.jpg`, photo.type);
 
-    // ── Record the pHash row now that we know the real S3 key ──────────────
-    // (Called exactly once — the earlier `findDuplicate` was read-only.)
-    if (phashHex) {
-      try {
-        await recordPhotoHash({
-          entityType: 'tree',
-          entityId: treeId || farmerId,
-          hashHex: phashHex,
-          storageRef: s3Key,
-          metadata: {
-            farmerId,
-            region,
-            exifLat,
-            exifLon,
-            s3Bucket: process.env.AWS_S3_BUCKET,
-          },
-        });
-      } catch (err) {
-        // Non-fatal.
-        console.error('[planting/photo] hash record failed:', err);
-      }
-    }
+    const storageRef = s3Key ?? ipfsResult.cid ?? `${farmerId}-${Date.now()}`;
+    await safelyRecordUploadedPhotoHash({
+      entityType: 'tree',
+      entityId: treeId || farmerId,
+      hashHex: dedupVerdict.phash.hex,
+      storageRef,
+      metadata: {
+        farmerId,
+        region,
+        exifLat: exifLat ?? null,
+        exifLon: exifLon ?? null,
+        s3Bucket: process.env.AWS_S3_BUCKET,
+        ipfsCid: ipfsResult.cid,
+      },
+      routeLabel: 'planting/photo',
+    });
+
+    const regionLat = exifLat ?? lat;
+    const regionLon = exifLon ?? lon;
 
     // Store hashed region for the live map (no raw GPS persisted)
-    const { regionKey, centerLat, centerLon } = buildRegionHash({ lat: exifLat, lon: exifLon });
+    const { regionKey, centerLat, centerLon } = buildRegionHash({ lat: regionLat, lon: regionLon });
     try {
       const pool = getPool();
       await pool.query(
@@ -110,7 +136,7 @@ export async function POST(request: Request) {
 
     // Upsert a hashed regional coordinate for the live map (precision-5 ≈ 5km cell).
     // Exact GPS is never stored.
-    const geohash = encodeGeohash(exifLat, exifLon, 5);
+    const geohash = encodeGeohash(regionLat, regionLon, 5);
     await getPool()
       .query(
         `INSERT INTO tree_map_points (geohash, region, tree_count)
@@ -133,6 +159,10 @@ export async function POST(request: Request) {
       );
     }
 
+    // Import CDN utilities for photo URL
+    const { getCdnPhotoUrl } = await import('@/lib/cdn/cdn-url');
+    const cdnPhotoUrl = s3Key ? getCdnPhotoUrl(s3Key) : undefined;
+
     return NextResponse.json(
       {
         message: 'Photo uploaded to IPFS and verified successfully.',
@@ -140,8 +170,9 @@ export async function POST(request: Request) {
         ipfsUrl: ipfsResult.ipfsUrl,
         gatewayUrl: ipfsResult.gatewayUrl,
         s3Key,
+        cdnUrl: cdnPhotoUrl,
         encryptedGps,
-        hash: phashHex,
+        hash: dedupVerdict.phash.hex,
       },
       { status: 201 }
     );
